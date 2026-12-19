@@ -181,6 +181,191 @@ async function callGemini(payload) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Auth: username/password accounts on top of Supabase Auth.
+// Usernames map to a Supabase Auth email; accounts without an email get a
+// synthetic, non-routable address and are auto-confirmed (no mail is sent).
+// ---------------------------------------------------------------------------
+
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const SYNTHETIC_DOMAIN = process.env.SYNTHETIC_EMAIL_DOMAIN || 'zad.invalid';
+const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const BAD_CREDENTIALS = { error: 'invalid_credentials', message: 'Wrong username or password.' };
+
+function normUsername(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+async function sb(pathname, opts) {
+  const o = opts || {};
+  const headers = { apikey: o.key || SERVICE_KEY, 'content-type': 'application/json' };
+  if (o.token) headers.authorization = 'Bearer ' + o.token;
+  if (o.prefer) headers.prefer = o.prefer;
+  const r = await fetch(SUPABASE_URL + pathname, {
+    method: o.method || 'GET',
+    headers,
+    body: o.body ? JSON.stringify(o.body) : undefined,
+  });
+  const text = await r.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = { raw: text }; }
+  return { ok: r.ok, status: r.status, data };
+}
+
+function sbMessage(data) {
+  if (!data) return '';
+  return String(data.msg || data.message || data.error_description || data.error || data.raw || '');
+}
+
+async function findIdentity(identifier) {
+  const id = String(identifier || '').trim().toLowerCase();
+  if (!id) return null;
+  const column = id.includes('@') ? 'email' : 'username';
+  const q = '/rest/v1/auth_identities?select=username,user_id,email,has_real_email&' +
+    column + '=eq.' + encodeURIComponent(id) + '&limit=1';
+  const r = await sb(q);
+  if (!r.ok || !Array.isArray(r.data) || !r.data.length) return null;
+  return r.data[0];
+}
+
+function sessionPayload(data, ident) {
+  const user = (data && data.user) || {};
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expires_in: data.expires_in,
+    token_type: data.token_type || 'bearer',
+    user: { id: user.id, email: ident && ident.has_real_email ? ident.email : null },
+  };
+}
+
+async function handleSignup(payload) {
+  if (!SERVICE_KEY) return { status: 503, body: { error: 'auth_unavailable' } };
+  const username = normUsername(payload.username);
+  const password = String(payload.password || '');
+  const realEmail = String(payload.email || '').trim().toLowerCase();
+
+  if (!USERNAME_RE.test(username)) {
+    return { status: 400, body: { error: 'bad_username', message: '3-20 characters: a-z, 0-9, underscore.' } };
+  }
+  if (password.length < 8 || password.length > 72) {
+    return { status: 400, body: { error: 'weak_password', message: 'Password must be 8-72 characters.' } };
+  }
+  if (realEmail && !EMAIL_RE.test(realEmail)) {
+    return { status: 400, body: { error: 'bad_email', message: 'That email address is not valid.' } };
+  }
+  if (await findIdentity(username)) return { status: 409, body: { error: 'username_taken' } };
+  if (realEmail && (await findIdentity(realEmail))) return { status: 409, body: { error: 'email_taken' } };
+
+  const email = realEmail || username + '@' + SYNTHETIC_DOMAIN;
+  let userId = null;
+
+  if (realEmail) {
+    const r = await sb('/auth/v1/signup', {
+      method: 'POST',
+      key: SUPABASE_ANON_KEY,
+      body: { email, password, data: { username } },
+    });
+    const msg = sbMessage(r.data);
+    if (!r.ok) {
+      if (/already|registered|exists/i.test(msg)) return { status: 409, body: { error: 'email_taken' } };
+      if (/password/i.test(msg)) return { status: 400, body: { error: 'weak_password', message: msg.slice(0, 200) } };
+      return { status: 400, body: { error: 'signup_failed', message: msg.slice(0, 200) } };
+    }
+    userId = (r.data && r.data.user && r.data.user.id) || (r.data && r.data.id) || null;
+    if (!userId) return { status: 500, body: { error: 'signup_failed' } };
+  } else {
+    const r = await sb('/auth/v1/admin/users', {
+      method: 'POST',
+      body: { email, password, email_confirm: true, user_metadata: { username } },
+    });
+    if (!r.ok || !r.data || !r.data.id) {
+      return { status: 400, body: { error: 'signup_failed', message: sbMessage(r.data).slice(0, 200) } };
+    }
+    userId = r.data.id;
+  }
+
+  const ins = await sb('/rest/v1/auth_identities', {
+    method: 'POST',
+    prefer: 'return=minimal',
+    body: { username, user_id: userId, email, has_real_email: Boolean(realEmail) },
+  });
+  if (!ins.ok) {
+    await sb('/auth/v1/admin/users/' + userId, { method: 'DELETE' });
+    return { status: 409, body: { error: 'username_taken' } };
+  }
+  return { status: 200, body: { needs_code: Boolean(realEmail), username } };
+}
+
+async function handleConfirm(payload) {
+  if (!SERVICE_KEY) return { status: 503, body: { error: 'auth_unavailable' } };
+  const username = normUsername(payload.username);
+  const code = String(payload.code || '').trim();
+  if (!code) return { status: 401, body: { error: 'invalid_code' } };
+
+  const ident = await findIdentity(username);
+  if (!ident) return { status: 401, body: { error: 'invalid_code' } };
+
+  const r = await sb('/auth/v1/verify', {
+    method: 'POST',
+    key: SUPABASE_ANON_KEY,
+    body: { type: 'signup', email: ident.email, token: code },
+  });
+  if (!r.ok || !r.data || !r.data.access_token) return { status: 401, body: { error: 'invalid_code' } };
+
+  await sb('/rest/v1/profiles', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: { id: r.data.user.id, username: ident.username, email: ident.has_real_email ? ident.email : null },
+  });
+  return { status: 200, body: sessionPayload(r.data, ident) };
+}
+
+async function handleLogin(payload) {
+  if (!SERVICE_KEY) return { status: 503, body: { error: 'auth_unavailable' } };
+  const identifier = String(payload.identifier || '').trim();
+  const password = String(payload.password || '');
+  if (!identifier || !password) return { status: 401, body: BAD_CREDENTIALS };
+
+  const ident = await findIdentity(identifier);
+  if (!ident) return { status: 401, body: BAD_CREDENTIALS };
+
+  const r = await sb('/auth/v1/token?grant_type=password', {
+    method: 'POST',
+    key: SUPABASE_ANON_KEY,
+    body: { email: ident.email, password },
+  });
+  if (!r.ok || !r.data || !r.data.access_token) {
+    const msg = sbMessage(r.data);
+    if (/confirm/i.test(msg)) return { status: 403, body: { error: 'email_not_confirmed' } };
+    return { status: 401, body: BAD_CREDENTIALS };
+  }
+  return { status: 200, body: sessionPayload(r.data, ident) };
+}
+
+async function handleRecover(payload) {
+  if (!SERVICE_KEY) return { status: 503, body: { error: 'auth_unavailable' } };
+  const identifier = String(payload.username || payload.identifier || payload.email || '').trim();
+  const ident = await findIdentity(identifier);
+  if (!ident || !ident.has_real_email) return { status: 400, body: { error: 'no_email' } };
+
+  const r = await sb('/auth/v1/recover', {
+    method: 'POST',
+    key: SUPABASE_ANON_KEY,
+    body: { email: ident.email },
+  });
+  if (!r.ok) return { status: 502, body: { error: 'send_failed' } };
+  return { status: 200, body: { ok: true } };
+}
+
+const AUTH_ROUTES = {
+  '/auth/signup': handleSignup,
+  '/auth/confirm': handleConfirm,
+  '/auth/login': handleLogin,
+  '/auth/recover': handleRecover,
+};
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -194,6 +379,24 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
+  const authHandler = AUTH_ROUTES[url.pathname];
+  if (authHandler) {
+    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' });
+    let authPayload;
+    try {
+      authPayload = JSON.parse((await readBody(req)) || '{}');
+    } catch (e) {
+      return json(res, 400, { error: 'invalid_json' });
+    }
+    let out;
+    try {
+      out = await authHandler(authPayload);
+    } catch (e) {
+      out = { status: 500, body: { error: 'server_error' } };
+    }
+    return json(res, out.status, out.body);
+  }
+
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
     return json(res, 200, {
       ok: true,
@@ -201,6 +404,7 @@ const server = http.createServer(async (req, res) => {
       model: GEMINI_MODEL,
       supabase_configured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY),
       gemini_configured: Boolean(GEMINI_API_KEY),
+    auth_configured: Boolean(SERVICE_KEY && SUPABASE_URL),
     });
   }
 

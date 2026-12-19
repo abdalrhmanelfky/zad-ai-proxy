@@ -121,6 +121,29 @@ function buildUserText(payload) {
   return parts.join('\n');
 }
 
+function normalizeTasks(parsed) {
+  let raw = [];
+  if (Array.isArray(parsed)) raw = parsed;
+  else if (parsed && Array.isArray(parsed.tasks)) raw = parsed.tasks;
+  else if (parsed && Array.isArray(parsed.suggestions)) raw = parsed.suggestions;
+  else if (parsed && Array.isArray(parsed.items)) raw = parsed.items;
+  return raw
+    .filter((t) => t && typeof t === 'object')
+    .map((t) => {
+      const title = t.title || t.task || t.name || t.text || '';
+      return { title, priority: t.priority, due: t.due || t.date || '', note: t.note || t.details || '' };
+    })
+    .filter((t) => typeof t.title === 'string' && t.title.trim())
+    .slice(0, 12)
+    .map((t, i) => ({
+      order: i + 1,
+      title: String(t.title).trim().slice(0, 120),
+      priority: ['high', 'medium', 'low'].includes(t.priority) ? t.priority : 'medium',
+      due: typeof t.due === 'string' ? t.due.trim().slice(0, 10) : '',
+      note: typeof t.note === 'string' ? t.note.trim().slice(0, 160) : '',
+    }));
+}
+
 async function callGemini(payload) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 25000);
@@ -167,18 +190,7 @@ async function callGemini(payload) {
     } catch (_) {
       return { error: 'model_invalid_json', status: 502 };
     }
-    const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
-    const cleaned = tasks
-      .filter((t) => t && typeof t.title === 'string' && t.title.trim())
-      .slice(0, 12)
-      .map((t, i) => ({
-        order: i + 1,
-        title: String(t.title).trim().slice(0, 120),
-        priority: ['high', 'medium', 'low'].includes(t.priority) ? t.priority : 'medium',
-        due: typeof t.due === 'string' ? t.due.trim().slice(0, 10) : '',
-        note: typeof t.note === 'string' ? t.note.trim().slice(0, 160) : '',
-      }));
-    return { suggestions: cleaned };
+    return { suggestions: normalizeTasks(parsed) };
   } finally {
     clearTimeout(timer);
   }
@@ -195,8 +207,6 @@ async function callGroq(payload) {
       body: JSON.stringify({
         model: GROQ_MODEL,
         temperature: 0.3,
-        max_tokens: 1500,
-        response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: SYSTEM_INSTRUCTION },
           { role: 'user', content: buildUserText(payload) },
@@ -216,22 +226,12 @@ async function callGroq(payload) {
     if (!text) return { error: 'groq_empty_response', status: 502 };
     let parsed;
     try {
-      parsed = JSON.parse(text);
+      const cleanedText = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+      parsed = JSON.parse(cleanedText);
     } catch (_) {
       return { error: 'groq_model_invalid_json', status: 502 };
     }
-    const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
-    const cleaned = tasks
-      .filter((t) => t && typeof t.title === 'string' && t.title.trim())
-      .slice(0, 12)
-      .map((t, i) => ({
-        order: i + 1,
-        title: String(t.title).trim().slice(0, 120),
-        priority: ['high', 'medium', 'low'].includes(t.priority) ? t.priority : 'medium',
-        due: typeof t.due === 'string' ? t.due.trim().slice(0, 10) : '',
-        note: typeof t.note === 'string' ? t.note.trim().slice(0, 160) : '',
-      }));
-    return { suggestions: cleaned };
+    return { suggestions: normalizeTasks(parsed) };
   } finally {
     clearTimeout(timer);
   }
@@ -248,6 +248,92 @@ const SYNTHETIC_DOMAIN = process.env.SYNTHETIC_EMAIL_DOMAIN || 'zad.invalid';
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const BAD_CREDENTIALS = { error: 'invalid_credentials', message: 'Wrong username or password.' };
+
+// --- Our own confirmation / reset codes, sent through MailerSend ------------
+// Supabase's dashboard templates are not applied on this project's custom SMTP,
+// so the proxy issues the six-digit code itself and mails it. Supabase Auth
+// still owns the code (admin generate_link returns the OTP without mailing it)
+// and still verifies it, so nothing about expiry or single use changes.
+
+const MAILERSEND_API_TOKEN = process.env.MAILERSEND_API_TOKEN || '';
+const MAIL_FROM = process.env.MAIL_FROM || 'noreply@test-zkq340e5w1kgd796.mlsender.net';
+const MAIL_FROM_NAME = process.env.MAIL_FROM_NAME || 'Zad';
+const CODE_SEND_WINDOW_MS = 10 * 60 * 1000;
+const CODE_SEND_MAX = 3;
+const CODE_TRY_WINDOW_MS = 10 * 60 * 1000;
+const CODE_TRY_MAX = 6;
+const CODE_SEND = new Map();
+const CODE_TRIES = new Map();
+
+function windowHit(map, key, windowMs, max) {
+  const now = Date.now();
+  const hits = (map.get(key) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= max) {
+    const oldest = hits[0];
+    map.set(key, hits);
+    return Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+  }
+  hits.push(now);
+  map.set(key, hits);
+  if (map.size > 5000) map.clear();
+  return 0;
+}
+
+function codeEmailHtml(code, kind) {
+  const title = kind === 'recovery' ? 'كود استرجاع كلمة السر - Zad' : 'كود تأكيد الحساب - Zad';
+  const lead = kind === 'recovery' ? 'كود استرجاع كلمة السر بتاعك هو:' : 'كود تأكيد الحساب بتاعك هو:';
+  return '<div dir="rtl" style="font-family:Arial,Helvetica,sans-serif;text-align:right">'
+    + '<h2>' + title + '</h2>'
+    + '<p>' + lead + '</p>'
+    + '<p style="font-size:30px;font-weight:700;letter-spacing:8px">' + code + '</p>'
+    + '<p>الكود صالح لمدة 10 دقايق. لو مش إنت اللي طلبت ده، اتجاهل الرسالة دي.</p>'
+    + '<p>فريق Zad</p></div>';
+}
+
+async function sendCodeEmail(to, code, kind) {
+  if (!MAILERSEND_API_TOKEN) return { ok: false, reason: 'no_mail_token' };
+  const subject = kind === 'recovery' ? 'كود استرجاع كلمة السر - Zad' : 'كود تأكيد الحساب - Zad';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const r = await fetch('https://api.mailersend.com/v1/email', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${MAILERSEND_API_TOKEN}` },
+      body: JSON.stringify({
+        from: { email: MAIL_FROM, name: MAIL_FROM_NAME },
+        to: [{ email: to }],
+        subject,
+        html: codeEmailHtml(code, kind),
+      }),
+    });
+    if (r.status >= 200 && r.status < 300) return { ok: true };
+    const detail = (await r.text()).slice(0, 200);
+    console.log('mailersend send failed', r.status, detail);
+    return { ok: false, reason: 'http_' + r.status };
+  } catch (e) {
+    console.log('mailersend send threw', String(e).slice(0, 120));
+    return { ok: false, reason: 'network' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function otpFrom(data) {
+  if (!data) return null;
+  return data.email_otp || (data.properties && data.properties.email_otp) || null;
+}
+
+async function issueCode(email, type) {
+  const r = await sb('/auth/v1/admin/generate_link', { method: 'POST', body: { type, email } });
+  const code = otpFrom(r.data);
+  if (!r.ok || !code) {
+    const msg = sbMessage(r.data);
+    console.log('generate_link failed', r.status, JSON.stringify(r.data).slice(0, 200));
+    return { ok: false, msg };
+  }
+  return { ok: true, code };
+}
 
 function normUsername(value) {
   return String(value || '').trim().toLowerCase();
@@ -318,21 +404,31 @@ async function handleSignup(payload) {
   let userId = null;
 
   if (realEmail) {
-    const r = await sb('/auth/v1/signup', {
+    const wait = windowHit(CODE_SEND, email, CODE_SEND_WINDOW_MS, CODE_SEND_MAX);
+    if (wait) return { status: 429, body: { error: 'too_many_requests', retry_after: wait } };
+    const r = await sb('/auth/v1/admin/users', {
       method: 'POST',
-      key: SUPABASE_ANON_KEY,
-      body: { email, password, data: { username } },
+      body: { email, password, email_confirm: false, user_metadata: { username } },
     });
     const msg = sbMessage(r.data);
-    if (!r.ok) {
+    if (!r.ok || !r.data || !r.data.id) {
       if (/already|registered|exists/i.test(msg)) return { status: 409, body: { error: 'email_taken' } };
       if (/password/i.test(msg)) return { status: 400, body: { error: 'weak_password', message: msg.slice(0, 200) } };
       return { status: 400, body: { error: 'signup_failed', message: msg.slice(0, 200) } };
     }
-    userId = (r.data && r.data.user && r.data.user.id) || (r.data && r.data.id) || null;
-    if (!userId) return { status: 500, body: { error: 'signup_failed' } };
-    const exists = await sb('/auth/v1/admin/users/' + userId);
-    if (!exists.ok) return { status: 409, body: { error: 'email_taken' } };
+    userId = r.data.id;
+    const issued = await issueCode(email, 'signup');
+    const sent = issued.ok ? await sendCodeEmail(email, issued.code, 'signup') : { ok: false };
+    if (!issued.ok || !sent.ok) {
+      await sb('/auth/v1/admin/users/' + userId, { method: 'DELETE' });
+      return {
+        status: 502,
+        body: {
+          error: 'email_send_failed',
+          message_ar: 'مش قادرين نبعت كود التأكيد دلوقتي. جرّب تاني بعد شوية، أو سجّل من غير إيميل.',
+        },
+      };
+    }
   } else {
     const r = await sb('/auth/v1/admin/users', {
       method: 'POST',
@@ -377,6 +473,9 @@ async function handleConfirm(payload) {
   const ident = await findIdentity(username);
   if (!ident) return { status: 401, body: { error: 'invalid_code' } };
 
+  const tryWait = windowHit(CODE_TRIES, ident.email, CODE_TRY_WINDOW_MS, CODE_TRY_MAX);
+  if (tryWait) return { status: 429, body: { error: 'too_many_requests', retry_after: tryWait } };
+
   const r = await sb('/auth/v1/verify', {
     method: 'POST',
     key: SUPABASE_ANON_KEY,
@@ -420,20 +519,19 @@ async function handleRecover(payload) {
   const ident = await findIdentity(identifier);
   if (!ident || !ident.has_real_email) return { status: 400, body: { error: 'no_email' } };
 
-  const r = await sb('/auth/v1/otp', {
-    method: 'POST',
-    key: SUPABASE_ANON_KEY,
-    body: { email: ident.email, create_user: false },
-  });
-  if (!r.ok) {
-    const msg = sbMessage(r.data);
-    if (/rate|seconds|too many/i.test(msg)) {
-      const body = { error: 'too_many_requests' };
-      const wait = retryAfterFrom(msg);
-      if (wait !== null) body.retry_after = wait;
-      return { status: 429, body };
-    }
-    return { status: 502, body: { error: 'send_failed' } };
+  const wait = windowHit(CODE_SEND, ident.email, CODE_SEND_WINDOW_MS, CODE_SEND_MAX);
+  if (wait) return { status: 429, body: { error: 'too_many_requests', retry_after: wait } };
+  const issued = await issueCode(ident.email, 'recovery');
+  if (!issued.ok) return { status: 502, body: { error: 'send_failed' } };
+  const sent = await sendCodeEmail(ident.email, issued.code, 'recovery');
+  if (!sent.ok) {
+    return {
+      status: 502,
+      body: {
+        error: 'email_send_failed',
+        message_ar: 'مش قادرين نبعت كود الاسترجاع دلوقتي. جرّب تاني بعد شوية.',
+      },
+    };
   }
   return { status: 200, body: { ok: true } };
 }
@@ -443,21 +541,25 @@ async function handleResendConfirmation(payload) {
   const ident = await findIdentity(payload.username || payload.identifier);
   if (!ident || !ident.has_real_email) return { status: 400, body: { error: 'no_email' } };
 
-  const r = await sb('/auth/v1/resend', {
-    method: 'POST',
-    key: SUPABASE_ANON_KEY,
-    body: { type: 'signup', email: ident.email },
-  });
-  if (!r.ok) {
-    const msg = sbMessage(r.data);
-    if (/already confirmed|already verified/i.test(msg)) return { status: 200, body: { ok: true } };
-    if (/rate|seconds|too many/i.test(msg)) {
-      const body = { error: 'too_many_requests' };
-      const wait = retryAfterFrom(msg);
-      if (wait !== null) body.retry_after = wait;
-      return { status: 429, body };
+  const wait = windowHit(CODE_SEND, ident.email, CODE_SEND_WINDOW_MS, CODE_SEND_MAX);
+  if (wait) return { status: 429, body: { error: 'too_many_requests', retry_after: wait } };
+  const issued = await issueCode(ident.email, 'signup');
+  if (!issued.ok) {
+    // Already confirmed: same answer the app got before, nothing to resend.
+    if (/already confirmed|already verified|already registered/i.test(issued.msg || '')) {
+      return { status: 200, body: { ok: true } };
     }
     return { status: 502, body: { error: 'send_failed' } };
+  }
+  const sent = await sendCodeEmail(ident.email, issued.code, 'signup');
+  if (!sent.ok) {
+    return {
+      status: 502,
+      body: {
+        error: 'email_send_failed',
+        message_ar: 'مش قادرين نبعت كود التأكيد دلوقتي. جرّب تاني بعد شوية.',
+      },
+    };
   }
   return { status: 200, body: { ok: true } };
 }
@@ -654,6 +756,7 @@ const server = http.createServer(async (req, res) => {
 
   const attempt = { text, timezone: payload.timezone, locale: payload.locale };
   const failures = [];
+  const details = [];
   let result = null;
   let provider = null;
 
@@ -665,7 +768,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (result && result.error) {
       failures.push(result.error);
-      console.warn('gemini failed, trying fallback:', result.error);
+      details.push({ provider: 'gemini', error: result.error, detail: result.detail || null });
+      console.warn('gemini failed, trying fallback:', result.error, result.detail || '');
       result = null;
     } else if (result) {
       provider = 'gemini';
@@ -682,7 +786,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (result && result.error) {
       failures.push(result.error);
-      console.error('groq failed too:', result.error);
+      details.push({ provider: 'groq', error: result.error, detail: result.detail || null });
+      console.error('groq failed too:', result.error, result.detail || '');
       result = null;
     } else if (result) {
       provider = 'groq';
@@ -697,6 +802,7 @@ const server = http.createServer(async (req, res) => {
       error: 'ai_unavailable',
       message_ar: 'الذكاء الاصطناعي مشغول دلوقتي، جرّب تاني بعد شوية.',
       attempts: failures,
+      details,
     });
   }
 
@@ -708,6 +814,25 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
+async function providerSelfCheck() {
+  const probe = { text: 'self check', timezone: 'UTC' };
+  const report = [];
+  try {
+    const g = await callGemini(probe);
+    report.push(g.error ? `gemini=FAIL(${g.error})` : 'gemini=OK');
+  } catch (e) {
+    report.push('gemini=FAIL(throw)');
+  }
+  try {
+    const q = await callGroq(probe);
+    report.push(q.error ? `groq=FAIL(${q.error})` : 'groq=OK');
+  } catch (e) {
+    report.push('groq=FAIL(throw)');
+  }
+  console.log('[startup] provider check: ' + report.join(' '));
+}
+
 server.listen(PORT, () => {
   console.log(`zad-ai-proxy listening on ${PORT}`);
+  providerSelfCheck().catch((e) => console.log('[startup] provider check crashed: ' + String(e)));
 });

@@ -1,0 +1,13 @@
+{
+  "name": "zad-ai-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Read-only AI task suggestion proxy for the Zad app",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

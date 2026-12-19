@@ -7,6 +7,7 @@
  */
 
 const http = require('http');
+const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT || 10000);
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
@@ -222,7 +223,7 @@ async function findIdentity(identifier) {
   const id = String(identifier || '').trim().toLowerCase();
   if (!id) return null;
   const column = id.includes('@') ? 'email' : 'username';
-  const q = '/rest/v1/auth_identities?select=username,user_id,email,has_real_email&' +
+  const q = '/rest/v1/auth_identities?select=username,user_id,email,has_real_email,recovery_hash,recovery_salt&' +
     column + '=eq.' + encodeURIComponent(id) + '&limit=1';
   const r = await sb(q);
   if (!r.ok || !Array.isArray(r.data) || !r.data.length) return null;
@@ -288,17 +289,28 @@ async function handleSignup(payload) {
     userId = r.data.id;
   }
 
+  let recoveryCode = null;
+  const identity = { username, user_id: userId, email, has_real_email: Boolean(realEmail) };
+  if (!realEmail) {
+    recoveryCode = newRecoveryCode();
+    const salt = crypto.randomBytes(16).toString('hex');
+    identity.recovery_salt = salt;
+    identity.recovery_hash = hashRecoveryCode(salt, recoveryCode);
+    identity.recovery_set_at = new Date().toISOString();
+  }
   const ins = await sb('/rest/v1/auth_identities', {
     method: 'POST',
     prefer: 'return=minimal',
-    body: { username, user_id: userId, email, has_real_email: Boolean(realEmail) },
+    body: identity,
   });
   if (!ins.ok) {
     console.log('identity insert failed', ins.status, JSON.stringify(ins.data).slice(0, 300));
     await sb('/auth/v1/admin/users/' + userId, { method: 'DELETE' });
     return { status: 409, body: { error: 'username_taken' } };
   }
-  return { status: 200, body: { needs_code: Boolean(realEmail), username } };
+  const signupBody = { needs_code: Boolean(realEmail), username };
+  if (recoveryCode) signupBody.recovery_code = recoveryCode;
+  return { status: 200, body: signupBody };
 }
 
 async function handleConfirm(payload) {
@@ -362,11 +374,89 @@ async function handleRecover(payload) {
   return { status: 200, body: { ok: true } };
 }
 
+function newRecoveryCode() {
+  return crypto.randomBytes(5).toString('hex').toUpperCase();
+}
+
+function hashRecoveryCode(salt, code) {
+  return crypto.createHash('sha256').update(String(salt) + String(code || '').trim().toUpperCase()).digest('hex');
+}
+
+function passwordProblem(password) {
+  if (password.length < 8 || password.length > 72) return 'Password must be 8-72 characters.';
+  return null;
+}
+
+async function setPassword(userId, password) {
+  const r = await sb('/auth/v1/admin/users/' + userId, { method: 'PUT', body: { password } });
+  return r.ok;
+}
+
+async function handleReset(payload) {
+  if (!SERVICE_KEY) return { status: 503, body: { error: 'auth_unavailable' } };
+  const password = String(payload.new_password || payload.password || '');
+  const problem = passwordProblem(password);
+  if (problem) return { status: 400, body: { error: 'weak_password', message: problem } };
+
+  const ident = await findIdentity(payload.username || payload.identifier);
+  if (!ident || !ident.has_real_email) return { status: 401, body: { error: 'invalid_code' } };
+
+  const code = String(payload.code || '').trim();
+  if (!code) return { status: 401, body: { error: 'invalid_code' } };
+
+  const v = await sb('/auth/v1/verify', {
+    method: 'POST',
+    key: SUPABASE_ANON_KEY,
+    body: { type: 'recovery', email: ident.email, token: code },
+  });
+  if (!v.ok) return { status: 401, body: { error: 'invalid_code' } };
+
+  const ok = await setPassword(ident.user_id, password);
+  if (!ok) return { status: 502, body: { error: 'reset_failed' } };
+  return { status: 200, body: { ok: true } };
+}
+
+async function handleRecoverCode(payload) {
+  if (!SERVICE_KEY) return { status: 503, body: { error: 'auth_unavailable' } };
+  const password = String(payload.new_password || payload.password || '');
+  const problem = passwordProblem(password);
+  if (problem) return { status: 400, body: { error: 'weak_password', message: problem } };
+
+  const ident = await findIdentity(payload.username || payload.identifier);
+  const code = String(payload.recovery_code || payload.code || '').trim().toUpperCase();
+  if (!ident || !ident.recovery_hash || !ident.recovery_salt || !code) {
+    return { status: 401, body: { error: 'invalid_recovery_code' } };
+  }
+  const expected = hashRecoveryCode(ident.recovery_salt, code);
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(String(ident.recovery_hash), 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { status: 401, body: { error: 'invalid_recovery_code' } };
+  }
+
+  const ok = await setPassword(ident.user_id, password);
+  if (!ok) return { status: 502, body: { error: 'reset_failed' } };
+  return { status: 200, body: { ok: true } };
+}
+
+const RESET_PAGE = [
+  '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">',
+  '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  '<title>Zad - استرجاع كلمة السر</title></head>',
+  '<body style="font-family:system-ui,sans-serif;background:#140b22;color:#f3eefc;padding:32px;line-height:1.7">',
+  '<h1 style="font-size:22px">Zad</h1>',
+  '<p>افتح تطبيق Zad، اختار «نسيت كلمة السر»، واكتب الكود اللي في الإيميل (6 أرقام).</p>',
+  '<p style="opacity:.7">Open the Zad app, choose "Forgot password", and enter the 6-digit code from this email. The link in the email is not needed.</p>',
+  '</body></html>',
+].join('');
+
 const AUTH_ROUTES = {
   '/auth/signup': handleSignup,
   '/auth/confirm': handleConfirm,
   '/auth/login': handleLogin,
   '/auth/recover': handleRecover,
+  '/auth/reset': handleReset,
+  '/auth/recover-code': handleRecoverCode,
 };
 
 const server = http.createServer(async (req, res) => {
@@ -398,6 +488,11 @@ const server = http.createServer(async (req, res) => {
       out = { status: 500, body: { error: 'server_error' } };
     }
     return json(res, out.status, out.body);
+  }
+
+  if (req.method === 'GET' && url.pathname === '/reset') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(RESET_PAGE);
   }
 
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
